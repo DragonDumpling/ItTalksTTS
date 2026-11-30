@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using ItTalksTTS.Core;
+using ItTalksTTS.Tts;
 
 namespace ItTalksTTS.Tts.Preprocess;
 
@@ -40,6 +41,8 @@ public sealed class PreprocessSetupService
         // llama-cpp-python's prebuilt Windows wheels live on a separate index, not PyPI.
         // Force binary-only so pip never tries to build from source (which needs CMake +
         // Visual Studio C/C++ compilers that most machines don't have).
+        // 0.3.19 is the newest cp313 Windows wheel whose ggml-cpu.dll is not compiled
+        // with AVX-512. Newer py3-none wheels fault on AVX2 CPUs and leak commit.
         await RunPythonAsync(
             venvPython,
             new[]
@@ -47,7 +50,7 @@ public sealed class PreprocessSetupService
                 "-m", "pip", "install",
                 "--only-binary", ":all:",
                 "--extra-index-url", "https://abetlen.github.io/llama-cpp-python/whl/cpu/",
-                "llama-cpp-python>=0.3.2",
+                "llama-cpp-python==0.3.19",
             },
             null,
             cancellationToken).ConfigureAwait(false);
@@ -124,6 +127,7 @@ public sealed class PreprocessSetupService
                 using var p = Process.Start(psi);
                 if (p is null)
                     continue;
+                ChildProcessTracker.Add(p);
                 var text = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
                 p.WaitForExit(5000);
                 var m = Regex.Match(text, @"Python 3\.(\d+)");
@@ -165,6 +169,7 @@ public sealed class PreprocessSetupService
         using var p = new Process { StartInfo = psi };
         if (!p.Start())
             throw new InvalidOperationException($"Failed to start: {psi.FileName}");
+        ChildProcessTracker.Add(p);
         p.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) _log(e.Data); };
         p.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) _log(e.Data); };
         p.BeginOutputReadLine();

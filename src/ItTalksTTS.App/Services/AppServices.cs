@@ -13,6 +13,11 @@ namespace ItTalksTTS.App.Services;
 public sealed class AppServices
 {
     private int _shutdownGate;
+    private readonly SemaphoreSlim _preprocessStartGate = new(1, 1);
+    private readonly TaskCompletionSource _shutdownCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _shuttingDown;
+
+    public bool IsShuttingDown => _shuttingDown;
 
     public SettingsStore SettingsStore { get; } = new();
 
@@ -56,12 +61,14 @@ public sealed class AppServices
 
     private void OnItemEnqueuedViaApi(Guid id)
     {
+        if (_shuttingDown)
+            return;
         var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null)
+        if (dispatcher is null || dispatcher.HasShutdownStarted)
             return;
         _ = dispatcher.InvokeAsync(async () =>
         {
-            if (!Settings.Autoplay || Playback.IsPlaying)
+            if (_shuttingDown || !Settings.Autoplay || Playback.IsPlaying)
                 return;
             await Playback.TryAutoplayChainAsync().ConfigureAwait(true);
         });
@@ -82,17 +89,28 @@ public sealed class AppServices
     /// <summary>Starts the preprocessing worker when enabled + installed; no-op otherwise.</summary>
     public async Task StartPreprocessIfEnabledAsync(CancellationToken cancellationToken = default)
     {
-        if (!Settings.PreprocessEnabled)
-            return;
-        if (Preprocess.State == PreprocessState.Running || Preprocess.State == PreprocessState.Starting)
-            return;
-        var model = PreprocessModelRegistry.FromId(Settings.PreprocessModelId);
-        if (!PreprocessSetup.IsInstalled(model))
+        // Initialize and the Voice-tab checkbox both call this at launch. Without
+        // the gate both observe Stopped and start a worker; the second assignment
+        // orphans the first process.
+        await _preprocessStartGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            Log.Append("Preprocess: enabled but not installed — use Install on the Voice tab.");
-            return;
+            if (_shuttingDown || !Settings.PreprocessEnabled)
+                return;
+            if (Preprocess.State == PreprocessState.Running || Preprocess.State == PreprocessState.Starting)
+                return;
+            var model = PreprocessModelRegistry.FromId(Settings.PreprocessModelId);
+            if (!PreprocessSetup.IsInstalled(model))
+            {
+                Log.Append("Preprocess: enabled but not installed — use Install on the Voice tab.");
+                return;
+            }
+            await Preprocess.StartAsync(cancellationToken).ConfigureAwait(false);
         }
-        await Preprocess.StartAsync(cancellationToken).ConfigureAwait(false);
+        finally
+        {
+            _preprocessStartGate.Release();
+        }
     }
 
     public void PersistSettings() => SettingsStore.Save(Settings);
@@ -103,84 +121,96 @@ public sealed class AppServices
         Log.Append($"API listening on http://127.0.0.1:{Api.Port}/ (see runtime.json for token).");
     }
 
-    /// <summary>Idempotent: safe to call from both SessionEnding and OnExit.</summary>
-    public async Task ShutdownAsync()
+    /// <summary>
+    /// Stops speech immediately and refuses new playback. Safe to call from the
+    /// window Closing handler; <see cref="ShutdownAsync"/> finishes the rest.
+    /// </summary>
+    public void RequestShutdown()
     {
-        if (Interlocked.Exchange(ref _shutdownGate, 1) != 0)
-            return;
-
+        _shuttingDown = true;
         try
         {
-            await Playback.StopAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            try
-            {
-                Log.Append("Shutdown: playback stop failed: " + ex.Message);
-            }
-            catch
-            {
-                /* ignore */
-            }
-        }
-
-        try
-        {
-            await Worker.StopAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            try
-            {
-                Log.Append("Shutdown: worker stop failed: " + ex.Message);
-            }
-            catch
-            {
-                /* ignore */
-            }
-        }
-
-        try
-        {
-            await Preprocess.StopAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            try
-            {
-                Log.Append("Shutdown: preprocess stop failed: " + ex.Message);
-            }
-            catch
-            {
-                /* ignore */
-            }
-        }
-
-        try
-        {
-            await Api.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            try
-            {
-                Log.Append("Shutdown: API stop failed: " + ex.Message);
-            }
-            catch
-            {
-                /* ignore */
-            }
-        }
-
-        try
-        {
-            if (File.Exists(AppPaths.RuntimePath))
-                File.Delete(AppPaths.RuntimePath);
+            Playback.SilenceOutput();
         }
         catch
         {
             /* ignore */
+        }
+
+        try
+        {
+            Queue.ResetPlayingToPending();
+        }
+        catch
+        {
+            /* ignore */
+        }
+    }
+
+    /// <summary>Kills worker processes without waiting. Used when shutdown itself is stuck.</summary>
+    public void ForceStopChildren()
+    {
+        RequestShutdown();
+        try { Worker.KillNow(); } catch { /* ignore */ }
+        try { Preprocess.KillNow(); } catch { /* ignore */ }
+    }
+
+    /// <summary>Idempotent: safe to call from both SessionEnding and OnExit. Later callers wait for the first.</summary>
+    public async Task ShutdownAsync()
+    {
+        if (Interlocked.Exchange(ref _shutdownGate, 1) != 0)
+        {
+            await _shutdownCompleted.Task.ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            RequestShutdown();
+            try { Log.Append("Shutting down."); } catch { /* ignore */ }
+
+            // Kill engines before waiting on playback. A stuck speak session must
+            // not keep Python workers, or the preprocessor, alive after the window is gone.
+            try { Worker.KillNow(); } catch { /* ignore */ }
+            try { Preprocess.KillNow(); } catch { /* ignore */ }
+
+            await TryStep("playback", Playback.StopAsync(TimeSpan.FromSeconds(2)), TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await TryStep("worker", Worker.StopAsync(TimeSpan.FromSeconds(2)), TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await TryStep("preprocess", Preprocess.StopAsync(TimeSpan.FromSeconds(2)), TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await TryStep("API", Api.DisposeAsync().AsTask(), TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+            try
+            {
+                if (File.Exists(AppPaths.RuntimePath))
+                    File.Delete(AppPaths.RuntimePath);
+            }
+            catch
+            {
+                /* ignore */
+            }
+        }
+        finally
+        {
+            _shutdownCompleted.TrySetResult();
+        }
+    }
+
+    private async Task TryStep(string name, Task work, TimeSpan budget)
+    {
+        try
+        {
+            var finished = await Task.WhenAny(work, Task.Delay(budget)).ConfigureAwait(false);
+            if (finished != work)
+            {
+                try { Log.Append($"Shutdown: {name} timed out."); } catch { /* ignore */ }
+                return;
+            }
+
+            await work.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            try { Log.Append($"Shutdown: {name} failed: " + ex.Message); } catch { /* ignore */ }
         }
     }
 }

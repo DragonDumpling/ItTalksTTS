@@ -1,7 +1,7 @@
 # Create a GitHub release and upload release\ItTalksTTS-Setup.exe (uses git credentials / GitHub Desktop login).
 param(
-    [string]$Tag = "v0.3.4",
-    [string]$Title = "ItTalksTTS 0.3.4",
+    [string]$Tag = "v0.3.5",
+    [string]$Title = "ItTalksTTS 0.3.5",
     [string]$Owner = "DragonDumpling",
     [string]$Repo = "ItTalksTTS"
 )
@@ -35,6 +35,13 @@ $headers = @{
 }
 
 $notes = @"
+## What's new in 0.3.5
+
+- **Add To Q opens The Q.** Adding text from The Paste switches to The Q.
+- **Closing the app stops speech and the engines.** Exiting no longer leaves the voice, Kokoro, or the preprocessor running. If shutdown stalls, those processes are killed with the app.
+- **The queue recovers after a crash.** A row left on Playing comes back as Pending the next time you open the app.
+- **Preprocessing no longer leaks memory.** The preprocessor is pinned to llama-cpp-python 0.3.19 so it loads on AVX2 CPUs. Newer builds crashed or abandoned about 1.3 GB on every request. A failed load is reported as Failed and is not retried. If preprocessing was already installed, use Reinstall on the Voice tab to pick up the fixed package.
+
 ## What's new in 0.3.4
 
 - **Phonon 31m** is a new local English voice on the Voice tab. Pick **Phonon31m**, run **Setup / Repair** (installs the ptts runtime, no PyTorch, and downloads about 65 MB of weights), then **Start engine**. The default voice is Easton; the list is the English catalog, including UK and character voices. Kokoro stays the default, and each engine keeps its own voice when you switch.

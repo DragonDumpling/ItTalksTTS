@@ -42,29 +42,36 @@ public partial class App : Application
         w.Show();
     }
 
-    private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
-    {
-        try
-        {
-            Services.ShutdownAsync().GetAwaiter().GetResult();
-        }
-        catch
-        {
-            /* ignore */
-        }
-    }
+    private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e) =>
+        ShutdownForExit();
 
     protected override void OnExit(ExitEventArgs e)
     {
+        ShutdownForExit();
+        base.OnExit(e);
+    }
+
+    /// <summary>
+    /// Runs cleanup off the UI thread. Speech callbacks used to call Dispatcher.Invoke
+    /// while this thread was blocked in shutdown, so the window disappeared and the
+    /// voice (and worker processes) kept going. If cleanup stalls, force the process
+    /// down — child processes are in a kill-on-close job, so they die with it.
+    /// </summary>
+    private static void ShutdownForExit()
+    {
         try
         {
-            Services.ShutdownAsync().GetAwaiter().GetResult();
+            Services.RequestShutdown();
+            var shutdown = Task.Run(() => Services.ShutdownAsync());
+            if (shutdown.Wait(TimeSpan.FromSeconds(4)))
+                return;
         }
         catch
         {
-            /* ignore */
+            /* fall through to a hard exit */
         }
 
-        base.OnExit(e);
+        try { Services.ForceStopChildren(); } catch { /* ignore */ }
+        Environment.Exit(0);
     }
 }

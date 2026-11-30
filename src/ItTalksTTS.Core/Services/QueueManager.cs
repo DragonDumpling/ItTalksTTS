@@ -18,6 +18,13 @@ public sealed class QueueManager
             Items.Clear();
             foreach (var item in QueuePersistence.Load())
             {
+                // A clip left in Playing means the last session died mid-speech.
+                if (item.State == QueueItemState.Playing)
+                {
+                    item.State = QueueItemState.Pending;
+                    item.ErrorMessage = null;
+                }
+
                 TryRepairKokoroNotRunningError(item);
                 Items.Add(item);
             }

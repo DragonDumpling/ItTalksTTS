@@ -209,6 +209,7 @@ public sealed class KokoroSetupService
             using var p = Process.Start(psi);
             if (p is null)
                 return false;
+            ChildProcessTracker.Add(p);
             if (!p.WaitForExit(5000))
             {
                 try { p.Kill(); } catch { /* ignore */ }
@@ -245,6 +246,7 @@ public sealed class KokoroSetupService
                 using var p = Process.Start(psi);
                 if (p is null)
                     continue;
+                ChildProcessTracker.Add(p);
                 var text = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
                 p.WaitForExit(5000);
                 var m = System.Text.RegularExpressions.Regex.Match(text, @"Python 3\.(\d+)");
@@ -470,6 +472,7 @@ public sealed class KokoroSetupService
         using var p = new Process { StartInfo = psi };
         if (!p.Start())
             throw new InvalidOperationException($"Failed to start: {psi.FileName}");
+        ChildProcessTracker.Add(p);
         p.OutputDataReceived += (_, e) =>
         {
             if (!string.IsNullOrEmpty(e.Data))

@@ -301,6 +301,8 @@ class _PrepModel:
 
 _prep: _PrepModel | None = None
 _cur_id = None
+_load_failed = False
+_load_error = ""
 
 
 def _emit(obj: dict) -> None:
@@ -311,9 +313,27 @@ def _emit(obj: dict) -> None:
 
 
 def _ensure_model():
-    global _prep
-    if _prep is None:
+    """Load the GGUF once. A failed load is remembered and never retried.
+
+    llama-cpp-python 0.3.21+ Windows wheels ship a ggml-cpu.dll built with AVX-512.
+    On a CPU without it, ctypes turns STATUS_ILLEGAL_INSTRUCTION into OSError and
+    C++ destructors do not run, so each attempt abandons about 1.3 GB of commit
+    (the CPU_REPACK buffer). Retrying on every request is what filled the pagefile.
+    """
+    global _prep, _load_failed, _load_error
+    if _prep is not None:
+        return _prep
+    if _load_failed:
+        raise RuntimeError(_load_error or "prep model failed to load")
+    try:
         _prep = _PrepModel()
+    except Exception:
+        _load_failed = True
+        _load_error = traceback.format_exc().rstrip()
+        print(_load_error, file=sys.stderr, flush=True)
+        raise
+    model_path = os.environ.get("ITTALKS_PREP_MODEL", "")
+    print(f"prep model loaded: {model_path}", file=sys.stderr, flush=True)
     return _prep
 
 
@@ -345,28 +365,44 @@ def _word_weights(text: str) -> list[int]:
     return [_count_syllables(w) for w in text.split()]
 
 
-def _rewrite(text: str) -> tuple[str, list[int]]:
+def _rewrite(text: str) -> tuple[str, list[int], bool]:
+    """Returns rewritten text, word weights, and whether the model failed to load.
+
+    The third value is true only for a hard load failure. The caller emits one
+    reply and then exits so the operating system reclaims any native allocation
+    the illegal-instruction path abandoned.
+    """
     stripped = text.strip()
     if not stripped:
-        return text, []
+        return text, [], False
     if len(stripped) <= 3:
-        return stripped, _word_weights(stripped)
+        return stripped, _word_weights(stripped), False
 
     pre = deterministic_prewrite(text)
+    fatal = False
     try:
         out = _ensure_model().rewrite(pre)
     except Exception:
-        # If the model fails, fall back to the deterministic pass so speech still
-        # benefits from the long-token replacement.
+        # Deterministic pass still strips tokens the TTS engine would spell out.
+        # Load failures are already on stderr; other failures get logged here.
+        if not _load_failed:
+            print(traceback.format_exc().rstrip(), file=sys.stderr, flush=True)
+        fatal = _load_failed
         out = pre
 
     cleaned = deterministic_postwrite(out)
     if not cleaned:
         cleaned = deterministic_postwrite(pre)
-    return cleaned, _word_weights(cleaned)
+    return cleaned, _word_weights(cleaned), fatal
+
+
+def _fatal_summary() -> str:
+    lines = [ln.strip() for ln in _load_error.splitlines() if ln.strip()]
+    return lines[-1] if lines else "prep model failed to load"
 
 
 def main() -> None:
+    global _cur_id
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -392,7 +428,19 @@ def main() -> None:
                 if not text.strip():
                     _emit({"ok": False, "error": "empty text"})
                     continue
-                cleaned, weights = _rewrite(text)
+                cleaned, weights, fatal = _rewrite(text)
+                if fatal:
+                    _emit({
+                        "ok": False,
+                        "fatal": True,
+                        "error": _fatal_summary(),
+                        "text": cleaned,
+                        "weights": weights,
+                    })
+                    # Exit without running GC finalizers. A half-initialized
+                    # llama context can fault again in __del__ and would keep
+                    # the leaked commit until this process is gone.
+                    os._exit(1)
                 _emit({"ok": True, "text": cleaned, "weights": weights})
             else:
                 _emit({"ok": False, "error": f"unknown cmd: {cmd}"})

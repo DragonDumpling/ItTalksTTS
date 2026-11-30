@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ItTalksTTS.Core;
+using ItTalksTTS.Tts;
 
 namespace ItTalksTTS.Tts.Preprocess;
 
@@ -32,9 +33,16 @@ public sealed class PreprocessSupervisor : IDisposable
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private Task? _stderrTask;
     private long _requestId;
+    private long? _commitBaseline;
+
+    /// <summary>Private-commit growth after the first successful request that means the worker is leaking.</summary>
+    private const long CommitGrowthLimitBytes = 512L * 1024 * 1024;
 
     public PreprocessState State { get; private set; } = PreprocessState.Stopped;
     public string? LastError { get; private set; }
+
+    /// <summary>Raised when <see cref="State"/> changes so the Voice tab can leave "Running".</summary>
+    public event Action? StateChanged;
 
     public PreprocessSupervisor(
         Action<string> log,
@@ -52,11 +60,12 @@ public sealed class PreprocessSupervisor : IDisposable
     {
         await StopAsync().ConfigureAwait(false);
         LastError = null;
+        _commitBaseline = null;
 
         var model = _activeModel();
         if (model is null)
         {
-            State = PreprocessState.Error;
+            SetState(PreprocessState.Error);
             LastError = "No preprocessing model selected.";
             _log(LastError);
             return;
@@ -65,7 +74,7 @@ public sealed class PreprocessSupervisor : IDisposable
         var script = _resolveWorkerScript();
         if (!File.Exists(script))
         {
-            State = PreprocessState.Error;
+            SetState(PreprocessState.Error);
             LastError = "prep_worker.py not found. Run Setup from the Voice tab.";
             _log(LastError);
             return;
@@ -74,7 +83,7 @@ public sealed class PreprocessSupervisor : IDisposable
         var python = _resolvePythonExe();
         if (!File.Exists(python))
         {
-            State = PreprocessState.Error;
+            SetState(PreprocessState.Error);
             LastError = "Preprocess Python environment not installed. Use the Install button on the Voice tab.";
             _log(LastError);
             return;
@@ -83,7 +92,7 @@ public sealed class PreprocessSupervisor : IDisposable
         var modelPath = AppPaths.PreprocessModelFile(model.FileName);
         if (!File.Exists(modelPath))
         {
-            State = PreprocessState.Error;
+            SetState(PreprocessState.Error);
             LastError = $"Preprocess model file missing: {model.FileName}";
             _log(LastError);
             return;
@@ -109,17 +118,26 @@ public sealed class PreprocessSupervisor : IDisposable
         var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
         if (!p.Start())
         {
-            State = PreprocessState.Error;
+            SetState(PreprocessState.Error);
             LastError = "Failed to start preprocess worker process.";
             _log(LastError);
             return;
         }
 
+        ChildProcessTracker.Add(p);
         _process = p;
         _stdin = p.StandardInput;
         _stderrTask = Task.Run(() => ReadStdErr(p), cancellationToken);
         _log($"Preprocess worker started ({model.DisplayName}, PID {p.Id}).");
-        State = PreprocessState.Running;
+        SetState(PreprocessState.Running);
+    }
+
+    private void SetState(PreprocessState state)
+    {
+        if (State == state)
+            return;
+        State = state;
+        try { StateChanged?.Invoke(); } catch { /* a UI refresh must not break the worker */ }
     }
 
     private void ReadStdErr(Process p)
@@ -138,37 +156,77 @@ public sealed class PreprocessSupervisor : IDisposable
         {
             /* ignore */
         }
+
+        // The pipe closed because the process exited. An intentional stop sets
+        // State to Stopped before it kills, so this only flags a crash.
+        try
+        {
+            if (State == PreprocessState.Running && p.HasExited)
+            {
+                LastError ??= "Preprocess worker exited.";
+                _log(LastError);
+                SetState(PreprocessState.Error);
+            }
+        }
+        catch
+        {
+            /* process handle already disposed */
+        }
     }
 
-    public async Task StopAsync()
+    public Task StopAsync() => StopAsync(TimeSpan.FromSeconds(8));
+
+    /// <summary>Kills the preprocess tree without waiting. Safe to call while <see cref="StopAsync"/> is in progress.</summary>
+    public void KillNow() => KillTree(_process);
+
+    public async Task StopAsync(TimeSpan exitWait)
     {
-        State = PreprocessState.Stopped;
+        SetState(PreprocessState.Stopped);
         var stdin = _stdin;
         var p = _process;
+        var stderr = _stderrTask;
         _stdin = null;
         _process = null;
+        _stderrTask = null;
 
         try { stdin?.Dispose(); } catch { /* ignore */ }
 
-        if (p is { HasExited: false })
+        KillTree(p);
+
+        if (p is not null)
         {
-            try { p.Kill(entireProcessTree: true); } catch { /* ignore */ }
             try
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                using var cts = new CancellationTokenSource(exitWait);
                 await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
             }
             catch
             {
-                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                KillTree(p);
             }
+
+            p.Dispose();
         }
 
-        p?.Dispose();
-        if (_stderrTask is not null)
+        if (stderr is not null)
         {
-            try { await Task.WhenAny(_stderrTask, Task.Delay(3000)).ConfigureAwait(false); } catch { /* ignore */ }
-            _stderrTask = null;
+            try { await Task.WhenAny(stderr, Task.Delay(TimeSpan.FromMilliseconds(500))).ConfigureAwait(false); }
+            catch { /* ignore */ }
+        }
+    }
+
+    private static void KillTree(Process? process)
+    {
+        if (process is null)
+            return;
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch
+        {
+            /* ignore */
         }
     }
 
@@ -197,8 +255,9 @@ public sealed class PreprocessSupervisor : IDisposable
         {
             if (_process is null || _process.HasExited || _stdin is null)
             {
-                LastError = "Preprocess worker not running.";
-                State = PreprocessState.Error;
+                LastError = "Preprocess worker exited.";
+                _log(LastError);
+                SetState(PreprocessState.Error);
                 return new PreprocessResult(text, null);
             }
 
@@ -213,7 +272,8 @@ public sealed class PreprocessSupervisor : IDisposable
                 if (string.IsNullOrWhiteSpace(outLine))
                 {
                     LastError = "Empty response from preprocess worker.";
-                    State = PreprocessState.Error;
+                    _log(LastError);
+                    SetState(PreprocessState.Error);
                     return new PreprocessResult(text, null);
                 }
 
@@ -223,7 +283,24 @@ public sealed class PreprocessSupervisor : IDisposable
                 if (resp.Id is { } respId && respId != id)
                     continue; // stale
                 if (resp is not { Ok: true } || string.IsNullOrWhiteSpace(resp.Text))
-                    return new PreprocessResult(text, null); // graceful fallback — never block speech
+                {
+                    var detail = string.IsNullOrWhiteSpace(resp.Error)
+                        ? "Preprocess worker returned no text."
+                        : resp.Error.Trim();
+                    if (detail.Length > 800)
+                        detail = detail[..800] + "…";
+                    LastError = detail;
+                    _log("Preprocess failed: " + detail.Replace('\n', ' '));
+                    // fatal means the model cannot load. The worker exits after this
+                    // line so the leaked native commit dies with it. Do not restart.
+                    if (resp.Fatal || _process is null || _process.HasExited)
+                        SetState(PreprocessState.Error);
+                    var spoken = string.IsNullOrWhiteSpace(resp.Text) ? text : resp.Text!;
+                    return new PreprocessResult(spoken, resp.Weights);
+                }
+
+                if (_process is { } running)
+                    NoteCommit(running);
                 return new PreprocessResult(resp.Text!, resp.Weights);
             }
         }
@@ -240,13 +317,46 @@ public sealed class PreprocessSupervisor : IDisposable
             LastError = ex.Message;
             // Only treat it as a fatal worker error if the process actually died.
             if (_process is null || _process.HasExited)
-                State = PreprocessState.Error;
+            {
+                _log("Preprocess failed: " + ex.Message);
+                SetState(PreprocessState.Error);
+            }
             return new PreprocessResult(text, null);
         }
         finally
         {
             _ioLock.Release();
         }
+    }
+
+    private void NoteCommit(Process process)
+    {
+        long commit;
+        try
+        {
+            commit = ProcessTreeCommit.MaxPrivateBytes(process.Id);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (commit <= 0)
+            return;
+        if (_commitBaseline is null)
+        {
+            _commitBaseline = commit;
+            return;
+        }
+
+        var growth = commit - _commitBaseline.Value;
+        if (growth <= CommitGrowthLimitBytes)
+            return;
+
+        LastError = $"Preprocess worker commit grew by {growth / (1024 * 1024)} MB after the model loaded; stopping it.";
+        _log(LastError);
+        SetState(PreprocessState.Error);
+        KillTree(process);
     }
 
     public void Dispose()
@@ -267,6 +377,7 @@ internal sealed class PrepResponse
     [JsonPropertyName("id")] public long? Id { get; init; }
     [JsonPropertyName("ok")] public bool Ok { get; init; }
     [JsonPropertyName("error")] public string? Error { get; init; }
+    [JsonPropertyName("fatal")] public bool Fatal { get; init; }
     [JsonPropertyName("text")] public string? Text { get; init; }
     [JsonPropertyName("weights")] public List<int>? Weights { get; init; }
 }

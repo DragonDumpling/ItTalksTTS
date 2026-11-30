@@ -127,6 +127,7 @@ public sealed class WorkerSupervisor : IDisposable
             return;
         }
 
+        ChildProcessTracker.Add(p);
         _process = p;
         _stdin = p.StandardInput;
         _stderrTask = Task.Run(() => ReadStdErr(p), cancellationToken);
@@ -148,13 +149,20 @@ public sealed class WorkerSupervisor : IDisposable
         }
     }
 
-    public async Task StopAsync()
+    public Task StopAsync() => StopAsync(TimeSpan.FromSeconds(8));
+
+    /// <summary>Kills the worker tree without waiting. Safe to call while <see cref="StopAsync"/> is in progress.</summary>
+    public void KillNow() => KillTree(_process);
+
+    public async Task StopAsync(TimeSpan exitWait)
     {
         State = TtsServiceState.Stopped;
         var stdin = _stdin;
         var p = _process;
+        var stderr = _stderrTask;
         _stdin = null;
         _process = null;
+        _stderrTask = null;
 
         try
         {
@@ -165,49 +173,48 @@ public sealed class WorkerSupervisor : IDisposable
             /* ignore */
         }
 
-        if (p is { HasExited: false })
+        KillTree(p);
+
+        if (p is not null)
         {
             try
             {
-                p.Kill(entireProcessTree: true);
-            }
-            catch
-            {
-                /* ignore */
-            }
-
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                using var cts = new CancellationTokenSource(exitWait);
                 await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
             }
             catch
             {
-                try
-                {
-                    if (!p.HasExited)
-                        p.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                    /* ignore */
-                }
+                KillTree(p);
             }
+
+            p.Dispose();
         }
 
-        p?.Dispose();
-        if (_stderrTask is not null)
+        if (stderr is not null)
         {
             try
             {
-                await Task.WhenAny(_stderrTask, Task.Delay(3000)).ConfigureAwait(false);
+                await Task.WhenAny(stderr, Task.Delay(TimeSpan.FromMilliseconds(500))).ConfigureAwait(false);
             }
             catch
             {
                 /* ignore */
             }
+        }
+    }
 
-            _stderrTask = null;
+    private static void KillTree(Process? process)
+    {
+        if (process is null)
+            return;
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch
+        {
+            /* ignore */
         }
     }
 

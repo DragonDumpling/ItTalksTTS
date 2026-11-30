@@ -80,7 +80,12 @@ public sealed class PlaybackService
     /// <summary>Raised repeatedly during audio playback with the current 0.0–1.0 fraction, for word highlighting.</summary>
     public event Action<double>? SpeakProgress;
 
-    private void RaiseTransport() => PlaybackStateChanged?.Invoke();
+    private void RaiseTransport()
+    {
+        if (_app.IsShuttingDown)
+            return;
+        PlaybackStateChanged?.Invoke();
+    }
 
     private void SetPhase(PlaybackPhase phase, QueueItemModel? item)
     {
@@ -91,11 +96,50 @@ public sealed class PlaybackService
             ActiveSpokenText = null;
             ActiveSpokenWeights = null;
             PlaybackFraction = 0;
-            ActiveSpokenTextChanged?.Invoke();
-            SpeakProgress?.Invoke(0.0);
+            if (!_app.IsShuttingDown)
+            {
+                ActiveSpokenTextChanged?.Invoke();
+                SpeakProgress?.Invoke(0.0);
+            }
         }
+
+        if (_app.IsShuttingDown)
+            return;
         PhaseChanged?.Invoke();
         RaiseTransport();
+    }
+
+    /// <summary>
+    /// Cuts the current clip off immediately. Does not wait for the play session
+    /// to unwind, so it is safe to call from the UI thread while the window is closing.
+    /// </summary>
+    public void SilenceOutput()
+    {
+        try
+        {
+            _cts?.Cancel();
+        }
+        catch
+        {
+            /* ignore */
+        }
+
+        WaveOutEvent? wave;
+        lock (_waveLock)
+        {
+            wave = _activeWaveOut;
+            IsPaused = false;
+            _audioPhase = false;
+        }
+
+        try
+        {
+            wave?.Stop();
+        }
+        catch
+        {
+            /* ignore */
+        }
     }
 
     public async Task PauseAsync()
@@ -130,20 +174,25 @@ public sealed class PlaybackService
         RaiseTransport();
     }
 
-    public async Task StopAsync()
-    {
-        try
-        {
-            _cts?.Cancel();
-        }
-        catch
-        {
-            /* ignore */
-        }
+    public Task StopAsync() => StopAsync(TimeSpan.FromSeconds(45));
 
-        if (!await _playLock.WaitAsync(TimeSpan.FromSeconds(45)).ConfigureAwait(false))
+    public async Task StopAsync(TimeSpan waitForSession)
+    {
+        SilenceOutput();
+
+        if (!await _playLock.WaitAsync(waitForSession).ConfigureAwait(false))
         {
             _log("Playback: stop timed out waiting for session (lock still held).");
+            IsPlaying = false;
+            try
+            {
+                _app.Queue.ResetPlayingToPending();
+            }
+            catch
+            {
+                /* ignore */
+            }
+
             return;
         }
 
@@ -185,11 +234,15 @@ public sealed class PlaybackService
 
     private async Task PlayInternalAsync(IReadOnlyList<Guid>? idsOrNull, bool allowReplayFromCaller)
     {
+        if (_app.IsShuttingDown)
+            return;
         if (!await _playLock.WaitAsync(0).ConfigureAwait(false))
             return;
         _suppressAutoplay = idsOrNull is { Count: > 1 };
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
+        if (_app.IsShuttingDown)
+            _cts.Cancel();
         var token = _cts.Token;
         try
         {
@@ -281,7 +334,8 @@ public sealed class PlaybackService
             {
                 ActiveSpokenText = cached.SpokenText;
                 ActiveSpokenWeights = cached.Weights;
-                ActiveSpokenTextChanged?.Invoke();
+                if (!_app.IsShuttingDown)
+                    ActiveSpokenTextChanged?.Invoke();
                 SetPhase(PlaybackPhase.Playing, item);
                 _log("Replaying cached audio.");
                 await PlayWavFileAsync(cached.WavPath, token).ConfigureAwait(false);
@@ -300,7 +354,7 @@ public sealed class PlaybackService
             }
 
             var prepText = await PreprocessTextAsync(item.Text, token).ConfigureAwait(false);
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || _app.IsShuttingDown)
             {
                 _app.Queue.SetState(id, QueueItemState.Pending, null);
                 return; // Stop — don't chain
@@ -310,14 +364,15 @@ public sealed class PlaybackService
             // drives word highlighting. The weights align to prepText's whitespace split.
             ActiveSpokenText = prepText.Text;
             ActiveSpokenWeights = prepText.Weights;
-            ActiveSpokenTextChanged?.Invoke();
+            if (!_app.IsShuttingDown)
+                ActiveSpokenTextChanged?.Invoke();
 
             SetPhase(PlaybackPhase.Synthesizing, item);
             var resp = await _app.Worker.SendAsync(
                 BuildSynthesizeRequest(prepText.Text),
                 token).ConfigureAwait(false);
 
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || _app.IsShuttingDown)
             {
                 _app.Queue.SetState(id, QueueItemState.Pending, null);
                 return; // Stop — don't chain (was cancelled mid-synth)
@@ -380,7 +435,7 @@ public sealed class PlaybackService
             }
 
             SetPhase(PlaybackPhase.Idle, null);
-            if (advanceChain)
+            if (advanceChain && !_app.IsShuttingDown)
                 ClipFinished?.Invoke();
         }
     }
@@ -474,8 +529,14 @@ public sealed class PlaybackService
                 return new PreprocessSupervisor.PreprocessResult(text, null);
             return rewritten;
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested || _app.IsShuttingDown)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            if (token.IsCancellationRequested || _app.IsShuttingDown)
+                throw new OperationCanceledException(token);
             _log($"Preprocess skipped (using original): {Summarize(ex.Message)}");
             return new PreprocessSupervisor.PreprocessResult(text, null);
         }
@@ -497,35 +558,58 @@ public sealed class PlaybackService
                     lock (_waveLock)
                     {
                         _activeWaveOut = wo;
-                        _audioPhase = true;
+                        _audioPhase = !_app.IsShuttingDown && !token.IsCancellationRequested;
                         IsPaused = false;
                     }
 
-                    RaiseTransport();
-                    SpeakProgress?.Invoke(0.0);
+                    if (!_app.IsShuttingDown)
+                    {
+                        RaiseTransport();
+                        SpeakProgress?.Invoke(0.0);
+                    }
+
+                    var cancelled = false;
                     try
                     {
-                        wo.Init(output);
-                        wo.Play();
-                        while (wo.PlaybackState == PlaybackState.Playing || wo.PlaybackState == PlaybackState.Paused)
+                        if (token.IsCancellationRequested || _app.IsShuttingDown)
                         {
-                            token.ThrowIfCancellationRequested();
-                            if (wo.PlaybackState == PlaybackState.Playing && totalTime > TimeSpan.Zero)
+                            cancelled = true;
+                        }
+                        else
+                        {
+                            wo.Init(output);
+                            wo.Play();
+                            while (wo.PlaybackState == PlaybackState.Playing || wo.PlaybackState == PlaybackState.Paused)
                             {
-                                var ct = reader.CurrentTime;
-                                var f = ct / totalTime;
-                                if (f < 0) f = 0;
-                                if (f > 1) f = 1;
-                                PlaybackFraction = f;
-                                SpeakProgress?.Invoke(f);
+                                if (token.IsCancellationRequested || _app.IsShuttingDown)
+                                {
+                                    cancelled = true;
+                                    break;
+                                }
+
+                                if (wo.PlaybackState == PlaybackState.Playing && totalTime > TimeSpan.Zero)
+                                {
+                                    var ct = reader.CurrentTime;
+                                    var f = ct / totalTime;
+                                    if (f < 0) f = 0;
+                                    if (f > 1) f = 1;
+                                    PlaybackFraction = f;
+                                    if (!_app.IsShuttingDown)
+                                        SpeakProgress?.Invoke(f);
+                                }
+
+                                if (token.WaitHandle.WaitOne(40))
+                                {
+                                    cancelled = true;
+                                    break;
+                                }
                             }
-                            Thread.Sleep(40);
                         }
                     }
                     finally
                     {
-                        SpeakProgress?.Invoke(1.0);
-                        PlaybackFraction = 0;
+                        // Stop the device before any UI callback. Those callbacks marshal
+                        // onto the dispatcher, which is blocked while the window is closing.
                         lock (_waveLock)
                         {
                             if (ReferenceEquals(_activeWaveOut, wo))
@@ -536,7 +620,6 @@ public sealed class PlaybackService
                             }
                         }
 
-                        RaiseTransport();
                         try
                         {
                             wo.Stop();
@@ -545,7 +628,17 @@ public sealed class PlaybackService
                         {
                             /* ignore */
                         }
+
+                        PlaybackFraction = 0;
+                        if (!_app.IsShuttingDown)
+                        {
+                            SpeakProgress?.Invoke(cancelled ? 0.0 : 1.0);
+                            RaiseTransport();
+                        }
                     }
+
+                    if (cancelled || token.IsCancellationRequested || _app.IsShuttingDown)
+                        throw new OperationCanceledException(token);
                 },
                 token)
             .ConfigureAwait(false);
@@ -553,6 +646,8 @@ public sealed class PlaybackService
 
     public async Task TryAutoplayChainAsync()
     {
+        if (_app.IsShuttingDown)
+            return;
         if (!_app.Settings.Autoplay)
             return;
         if (IsPlaying)

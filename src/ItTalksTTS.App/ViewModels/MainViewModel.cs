@@ -96,6 +96,7 @@ public partial class MainViewModel : ObservableObject
         _svc.Playback.SpeakProgress += OnSpeakProgress;
         RefreshSetupGate();
         RefreshCursorHooksStatus();
+        _svc.Preprocess.StateChanged += () => OnUi(RefreshPreprocessStatus);
         RefreshPreprocessStatus();
         RebuildDisplay();
         _ = RefreshVoicesInternalAsync();
@@ -108,14 +109,14 @@ public partial class MainViewModel : ObservableObject
     public ServiceLogBuffer Log => _svc.Log;
 
     private void OnPlaybackStateChanged() =>
-        Application.Current.Dispatcher.Invoke(() =>
+        OnUi(() =>
         {
             OnPropertyChanged(nameof(IsPlaybackActive));
             OnPropertyChanged(nameof(PlayPauseButtonLabel));
         });
 
     private void OnPhaseChanged() =>
-        Application.Current.Dispatcher.Invoke(() =>
+        OnUi(() =>
         {
             IsPreprocessing = _svc.Playback.Phase == PlaybackPhase.Preprocessing;
             IsSynthesizing = _svc.Playback.Phase == PlaybackPhase.Synthesizing;
@@ -130,10 +131,40 @@ public partial class MainViewModel : ObservableObject
                 ActivePlaybackFraction = 0;
             IsSpeaking = _svc.Playback.Phase == PlaybackPhase.Playing;
             OnPropertyChanged(nameof(ActiveItemIsLoading));
+            RefreshPreprocessStatus();
         });
 
     private void OnActiveSpokenTextChanged() =>
-        Application.Current.Dispatcher.Invoke(() => RebuildDisplay());
+        OnUi(RebuildDisplay);
+
+    /// <summary>
+    /// Marshals to the dispatcher without blocking the caller. A blocking Invoke
+    /// deadlocks shutdown: OnExit waits for playback to finish, and playback waits
+    /// for the dispatcher to paint the speaking highlight.
+    /// </summary>
+    private void OnUi(Action action)
+    {
+        if (_svc.IsShuttingDown)
+            return;
+        var app = Application.Current;
+        if (app is null)
+            return;
+        var dispatcher = app.Dispatcher;
+        if (dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+            return;
+        if (dispatcher.CheckAccess())
+        {
+            try { action(); } catch { /* window is going away */ }
+            return;
+        }
+
+        _ = dispatcher.InvokeAsync(() =>
+        {
+            if (_svc.IsShuttingDown || dispatcher.HasShutdownStarted)
+                return;
+            try { action(); } catch { /* window is going away */ }
+        });
+    }
 
     private readonly List<Run> _wordRuns = new();
     private int _currentWordIndex = -1;
@@ -192,15 +223,15 @@ public partial class MainViewModel : ObservableObject
     partial void OnSelectedQueueTextChanged(string value)
     {
         if (!IsSpeaking)
-            Application.Current.Dispatcher.Invoke(() => RebuildDisplay());
+            OnUi(RebuildDisplay);
     }
 
     partial void OnIsSpeakingChanged(bool value) =>
-        Application.Current.Dispatcher.Invoke(() => RebuildDisplay());
+        OnUi(RebuildDisplay);
 
     private void OnSpeakProgress(double fraction)
     {
-        Application.Current.Dispatcher.Invoke(() =>
+        OnUi(() =>
         {
             ActivePlaybackFraction = fraction;
             if (_wordRuns.Count == 0)
@@ -266,7 +297,7 @@ public partial class MainViewModel : ObservableObject
 
     private void OnClipFinished()
     {
-        if (!Settings.Autoplay)
+        if (_svc.IsShuttingDown || !Settings.Autoplay)
             return;
         _ = Application.Current.Dispatcher.InvokeAsync(async () =>
         {
@@ -286,6 +317,7 @@ public partial class MainViewModel : ObservableObject
         var id = _svc.Queue.Enqueue(filtered.Trim(), "Manual");
         PasteText = "";
         SfxService.PlaySuccess();
+        RequestQueueTab?.Invoke();
         if (Settings.Autoplay && !_svc.Playback.IsPlaying)
             await _svc.Playback.PlayIdsAsync(new[] { id }).ConfigureAwait(true);
     }
@@ -359,14 +391,18 @@ public partial class MainViewModel : ObservableObject
             : PreprocessIsInstalled ? "Reinstall" : "Install";
         PreprocessStatusText = PreprocessIsBusy
             ? "Installing…"
-            : PreprocessIsInstalled
-                ? (_svc.Preprocess.State == PreprocessState.Running ? "Running" : "Installed")
-                : "Not installed";
+            : _svc.Preprocess.State == PreprocessState.Error
+                ? "Failed"
+                : PreprocessIsInstalled
+                    ? (_svc.Preprocess.State == PreprocessState.Running ? "Running" : "Installed")
+                    : "Not installed";
         PreprocessStatusBrush = PreprocessIsBusy
             ? Brushes.Gold
-            : _svc.Preprocess.State == PreprocessState.Running
-                ? Brushes.LimeGreen
-                : PreprocessIsInstalled ? Brushes.SteelBlue : Brushes.IndianRed;
+            : _svc.Preprocess.State == PreprocessState.Error
+                ? Brushes.IndianRed
+                : _svc.Preprocess.State == PreprocessState.Running
+                    ? Brushes.LimeGreen
+                    : PreprocessIsInstalled ? Brushes.SteelBlue : Brushes.IndianRed;
         OnPropertyChanged(nameof(CanTogglePreprocess));
     }
 
@@ -610,6 +646,7 @@ public partial class MainViewModel : ObservableObject
     }
 
     public event Action? RequestPasteTab;
+    public event Action? RequestQueueTab;
 
     public void SaveAutoplay() => _svc.PersistSettings();
 
@@ -711,7 +748,7 @@ public partial class MainViewModel : ObservableObject
 
         if (r.Voices is not { Count: > 0 })
             return;
-        Application.Current.Dispatcher.Invoke(() =>
+        OnUi(() =>
         {
             Voices.Clear();
             foreach (var v in r.Voices!)

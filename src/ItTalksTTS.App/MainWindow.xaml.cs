@@ -1,7 +1,9 @@
-﻿using System.Windows;
+﻿using System.ComponentModel;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
+using System.Windows.Threading;
 using ItTalksTTS.App.Services;
 using ItTalksTTS.App.ViewModels;
 using ItTalksTTS.Core.Models;
@@ -12,6 +14,7 @@ public partial class MainWindow : Window
 {
     private bool _tabSoundReady;
     private bool _engineComboReady;
+    private bool _preprocessUiReady;
 
     static MainWindow()
     {
@@ -33,12 +36,33 @@ public partial class MainWindow : Window
         InitializeComponent();
         var vm = new MainViewModel(this, App.Services);
         DataContext = vm;
-        vm.RequestPasteTab += () => RootTabs.SelectedIndex = 2;
+        vm.RequestPasteTab += () => SelectTab(2);
+        vm.RequestQueueTab += () => SelectTab(1);
         BindingOperations.EnableCollectionSynchronization(App.Services.Queue.Items, App.Services.Queue.SyncRoot);
         BindingOperations.EnableCollectionSynchronization(App.Services.Log.Lines, App.Services.Log.SyncRoot);
     }
 
     public MainViewModel Vm => (MainViewModel)DataContext;
+
+    /// <summary>
+    /// Switch tabs after the current click finishes. Selecting a tab while the
+    /// clicked control inside the old tab still holds focus is undone by WPF
+    /// as soon as mouse capture is released.
+    /// </summary>
+    private void SelectTab(int index)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (!IsLoaded || index < 0 || index >= RootTabs.Items.Count)
+                return;
+            RootTabs.SelectedIndex = index;
+            if (RootTabs.ItemContainerGenerator.ContainerFromIndex(index) is TabItem tab)
+            {
+                tab.IsSelected = true;
+                tab.Focus();
+            }
+        }, DispatcherPriority.Background);
+    }
 
     private void HandleGlobalButtonClick(RoutedEventArgs e)
     {
@@ -62,6 +86,7 @@ public partial class MainWindow : Window
         Vm.ApiListenInfo = $"POST http://127.0.0.1:{p}/v1/queue  —  Authorization: Bearer {preview}";
         _tabSoundReady = true;
         _engineComboReady = true;
+        _preprocessUiReady = true;
         await Vm.RunFirstLaunchSetupIfNeededAsync().ConfigureAwait(true);
         Vm.EnsureCursorHooksInstalled();
         _ = Vm.CheckForUpdatesAsync();
@@ -70,8 +95,27 @@ public partial class MainWindow : Window
         _ = Task.Run(async () =>
         {
             await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-            await Dispatcher.InvokeAsync(() => Vm.RefreshPreprocessStatus());
+            if (App.Services.IsShuttingDown)
+                return;
+            try
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!App.Services.IsShuttingDown)
+                        Vm.RefreshPreprocessStatus();
+                });
+            }
+            catch
+            {
+                /* dispatcher is already down */
+            }
         });
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        App.Services.RequestShutdown();
+        base.OnClosing(e);
     }
 
     private void Tabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -137,7 +181,9 @@ public partial class MainWindow : Window
 
     private async void PreprocessToggle_Changed(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not MainViewModel vm)
+        // Binding the checkbox during startup raises Checked. Initialize already
+        // starts the worker; handling it here spawned a second one.
+        if (!_preprocessUiReady || DataContext is not MainViewModel vm)
             return;
         SfxService.PlayButton();
         await vm.OnPreprocessEnabledToggledAsync().ConfigureAwait(true);
@@ -145,7 +191,7 @@ public partial class MainWindow : Window
 
     private async void PreprocessModel_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (DataContext is not MainViewModel vm)
+        if (!_preprocessUiReady || DataContext is not MainViewModel vm)
             return;
         if (PreprocessModelCombo.SelectedValue is string id)
             vm.Settings.PreprocessModelId = id;
